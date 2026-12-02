@@ -2237,7 +2237,8 @@ def backup_targets(fleet, only=None):
                 src[f"/src/data/{rel.strip('/')}"] = str(d)
         ex = ([f"/src/repo/{e}" for e in BACKUP_REPO_EXCLUDES]
               + [f"/src/home/{e}" for e in BACKUP_HOME_EXCLUDES]
-              + [f"/src/repo/{e.strip('/')}" for e in b.get("exclude", [])])
+              + [f"/src/repo/{e.strip('/')}" for e in b.get("exclude", [])]
+              + [f"/src/data/{e.strip('/')}" for e in b.get("data_exclude", [])])
         out.append((name, src, ex, b.get("sqlite", []), repo))
     if not only or "host" in only:
         # The host's own fleet state: this checkout (fleet.json is gitignored here) and
