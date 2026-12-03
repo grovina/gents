@@ -2819,8 +2819,45 @@ def _hk_weekly_worktrees(fleet, hk):
         print(f"worktree cleanup failed: {type(e).__name__}: {e}", file=sys.stderr)
 
 
+def _hk_emit_disk(fleet, line):
+    """Put `line` on the event bus of every running box with `"disk_alarm": true`.
+    Returns the boxes that did not get it."""
+    missed = []
+    for name, cfg in (fleet.get("repos") or {}).items():
+        if not (cfg.get("disk_alarm") and cfg.get("allow")):
+            continue
+        r = subprocess.run(["docker", "exec", container(name), "bash", "-lc", 'gent-events emit disk "msg=$1"', "_", line],
+                           capture_output=True, text=True)
+        print(f"disk event {'sent to' if not r.returncode else 'NOT SENT to'} {name}: {line}"
+              + (f" ({r.stderr.strip()[-200:]})" if r.returncode else ""), file=sys.stderr)
+        if r.returncode:
+            missed.append(name)
+    return missed
+
+
+def _hk_clean_box_tmp(fleet):
+    """For each running box with `"tmp_max_age_days": N`: delete what in its /tmp was neither
+    written, read nor changed for N days (all three, so a freshly unpacked old file stays),
+    then the directories that left empty. Runs as the box user, on /tmp's own filesystem."""
+    for name, cfg in (fleet.get("repos") or {}).items():
+        days = cfg.get("tmp_max_age_days")
+        if not (days and cfg.get("allow")) or container_state(name) != "running":
+            continue
+        mins = f"+{int(days) * 1440}"
+        script = ('find /tmp -xdev -mindepth 1 \\( -type f -o -type l \\) -user "$(id -u)" -mmin "$1" -amin "$1" -cmin "$1" -delete; '
+                  'find /tmp -xdev -mindepth 1 -type d -empty -user "$(id -u)" -mmin "$1" -delete')
+        r = subprocess.run(["docker", "exec", container(name), "sh", "-c", script, "_", mins],
+                           capture_output=True, text=True)
+        if r.returncode:   # worth a line in the journal, not an alert
+            print(f"tmp cleanup in {name}: {r.stderr.strip().splitlines()[-1][:200] if r.stderr.strip() else r.returncode}",
+                  file=sys.stderr)
+
+
 def cmd_fleet_housekeeping(fleet, a):
     hk = _hk_mod()
+    if getattr(a, "test_disk_event", False):
+        missed = _hk_emit_disk(fleet, "TEST, no action needed: this is how the host disk alarm reaches this box.")
+        sys.exit(1 if missed else 0)
     cfg = fleet.get("housekeeping") or {}
     hw, hh = cfg.get("host_disk_pct") or [80, 90]
     bw, bh = cfg.get("box_disk_gb") or [20, 50]
@@ -2839,6 +2876,9 @@ def cmd_fleet_housekeeping(fleet, a):
     if not a.dry_run:
         notes.extend(_hk_trim_shared_cache(fleet, hk))
         _hk_weekly_worktrees(fleet, hk)
+        _hk_clean_box_tmp(fleet)
+        pct, free, total = hk.disk_usage(fleet["state_root"])
+        lvl = hk.level_for(pct, hw, hh)
     msg = f"host disk {pct:.0f}% used — {hk.gb(free)} free of {hk.gb(total)} (warn {hw}%, hard {hh}%)"
     checks.append({"key": "host:disk", "level": lvl, "msg": msg + ("; " + "; ".join(notes) if notes else ""),
                    "detail": (lambda: _hk_top_dirs(fleet)) if lvl != hk.OK else None})
@@ -2956,6 +2996,10 @@ def cmd_fleet_housekeeping(fleet, a):
         for t in alerts:
             print(f"\n[would alert]\n{t}")
         return
+    # Boxes first: their bus must hear it even when Telegram is unreachable.
+    line = hk.disk_event(prev.get("host:disk"), new["host:disk"], now, msg)
+    if line:
+        _hk_emit_disk(fleet, line)
     if alerts:
         text = f"gents housekeeping on {os.uname().nodename}:\n\n" + "\n\n".join(alerts)
         err = hk.send_telegram(fleet["state_root"] / "secrets" / "alert.env", text)
@@ -3647,6 +3691,7 @@ def main():
     fhk = fsub.add_parser("housekeeping", help="measure host + box disks, backups, stopped boxes; alert on change (the half-hourly timer runs this)")
     fhk.add_argument("--quiet", action="store_true", help="print nothing unless something is alerted")
     fhk.add_argument("--dry-run", action="store_true", help="measure and show what would be alerted; send nothing, save nothing")
+    fhk.add_argument("--test-disk-event", action="store_true", help="only put a TEST disk line on the bus of every `disk_alarm` box")
     fw = fsub.add_parser("worktrees", help="remove merged, idle agent worktrees from the boxes (dry run unless --apply)")
     fw.add_argument("--apply", action="store_true", help="actually remove (default: list what would go)")
     fw.add_argument("--min-age-days", type=float, default=7, help="idle at least this long (default 7)")

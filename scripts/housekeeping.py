@@ -85,6 +85,18 @@ def reconcile(prev, checks, now, repeat_s=HARD_REPEAT_S):
     return alerts, state
 
 
+def disk_event(old, new, now, msg):
+    """The line a box that asked for `disk_alarm` gets on its event bus, or None.
+    `old`/`new` are the host:disk entries of the state before and after `reconcile`.
+    Only the hard level speaks (its first crossing, its repeats) and the recovery from it."""
+    was, is_ = (old or {}).get("level", OK), new.get("level", OK)
+    if is_ == HARD and (was != HARD or new.get("alerted_at") == now):
+        return f"HOST DISK ALARM: {msg}. The box shares this disk."
+    if was == HARD and is_ != HARD:
+        return f"HOST DISK recovered: {msg}."
+    return None
+
+
 def send_telegram(alert_env, text):
     """Best effort; returns an error string or None. Never raises: a failed alert must
     not stop the housekeeping run that found the problem."""

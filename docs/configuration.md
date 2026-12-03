@@ -238,6 +238,28 @@ Two things worth knowing:
   no running session holds its lock, and it has been idle 7 days (`--min-age-days`). Untracked
   scratch does not block; unmerged work is never touched. Stamp: `$state_root/worktrees-trim.stamp`.
 
+### A box that wants to hear about the disk
+
+Every box shares the host's disk, and the alerts above go to the host's owner. Two per-repo
+keys add what a box can use itself; both are off unless set:
+
+```json
+"repos": { "shop": { "disk_alarm": true, "tmp_max_age_days": 7 } }
+```
+
+- **`disk_alarm`** puts the host disk's `hard` level on that box's event bus (so
+  `gent-events next` wakes on it), when it is crossed, every 6 hours while it lasts, and once
+  on recovery. The threshold is `host_disk_pct`'s second number. The line reads
+  `• disk msg=HOST DISK ALARM: host disk 91% used — 83 GB free of 868 GB (warn 80%, hard 90%). The box shares this disk.`
+  and `… HOST DISK recovered: …` afterwards. `gent fleet housekeeping --test-disk-event`
+  sends a line marked TEST through the same path.
+- **`tmp_max_age_days`** deletes, on each run, the box user's files in `/tmp` that were neither
+  written, read nor changed for that many days, and the directories that leaves empty.
+  A box's `/tmp` is on its writable layer, so nothing else ever empties it.
+
+Both need the disk to still take writes: the alarm is early warning, not protection against
+a disk that is already full.
+
 ## Backups — the host backs up every box, boxes do nothing
 
 A fleet-level `backup` block in fleet.json turns it on (see `fleet.example.json`).

@@ -141,5 +141,26 @@ class WorktreeVerdict(unittest.TestCase):
         self.assertTrue(hk.worktree_verdict(self.w(locked=True, lock_alive=False), self.NOW)[0])
 
 
+class DiskEvent(unittest.TestCase):
+    NOW = 1_000_000.0
+
+    def run_levels(self, *steps):
+        """Feed (seconds, level) steps through reconcile; return the line of each step."""
+        state, out = {}, []
+        for dt, lvl in steps:
+            old = state.get("host:disk")
+            _, state = hk.reconcile(state, [chk("host:disk", lvl)], self.NOW + dt)
+            out.append(hk.disk_event(old, state["host:disk"], self.NOW + dt, "m"))
+        return [None if x is None else ("alarm" if "ALARM" in x else "recovered") for x in out]
+
+    def test_silent_below_hard(self):
+        self.assertEqual(self.run_levels((0, hk.OK), (60, hk.WARN), (120, hk.OK)), [None, None, None])
+
+    def test_alarm_once_then_repeats_then_recovers(self):
+        self.assertEqual(
+            self.run_levels((0, hk.HARD), (1800, hk.HARD), (hk.HARD_REPEAT_S, hk.HARD), (hk.HARD_REPEAT_S + 1800, hk.WARN)),
+            ["alarm", None, "alarm", "recovered"])
+
+
 if __name__ == "__main__":
     unittest.main()
