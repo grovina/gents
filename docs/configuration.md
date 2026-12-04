@@ -847,6 +847,20 @@ in its repo with `name: <box>`; the **host** applies it. The repo holds no host 
 - Nothing is published on the host: a box's cloudflared sidecar reaches its API by service name
   (one remotely-managed tunnel per box, token in `stack/<box>/tunnel.env`). Compose loads EVERY
   service's `env_file`, so create an empty placeholder for one not yet configured.
+- **The file is checked before the host runs it** (`scripts/compose_guard.py`). The box writes it and the host's
+  docker runs it, often from a timer with nobody watching, so anything reaching outside the box is refused:
+  - bind mounts, build contexts and `env_file`s must be inside the repo, `state_root/data/<box>` or
+    `secrets_root/stack/<box>`, with symlinks followed;
+  - only known service settings are accepted (no `privileged`, `cap_add`, `devices`, host or container
+    namespaces, `volumes_from`), and no `include`/`extends`, top-level `secrets`/`configs`, volume drivers or
+    custom subnets;
+  - the project, volume, network, container and built-image names must be the box's own.
+
+  `repos.<box>.stack.allow_paths` (host folders) and `.networks` (external networks it may join) widen this.
+  What is checked and run is a copy under `state_root/compose-guard/`. `ps`, `logs`, `config`, `stop` and `down`
+  run unchecked. **Not covered:** `host_stack` (it exists to be privileged), a repo's own scripts that you run on
+  the host, host environment variables the file interpolates, and a mounted folder swapped for a symlink between
+  the check and the start. Read what a box wrote before running any of those.
 - A bind-mounted Postgres data dir must exist empty, owned by 999:999, mode 0700, before the first
   start: the image entrypoint chowns only PGDATA, not the mount root.
 - `repos.<box>.backup.data` (`["files"]`) lists folders of `state_root/data/<box>/` that hold plain files, never a live

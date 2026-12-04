@@ -72,6 +72,11 @@ def read_gent_json(cfg):
     return None
 
 
+# A box writes its checkout, `.git/config` and hooks included, and git obeys them wherever it runs. The host's own
+# git calls on a checkout start with this, and stay with commands that read no file content (`status` and `diff`
+# run the filters the config names, which no option turns off: run those inside the box).
+BOX_GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+
 # Per-repo claude memory, relative to the repo root. Claude's own convention dir:
 # it is claude's data, not gent's — a bare `claude` session you run yourself in the
 # repo uses it too, and it sits next to the settings file that points at it.
@@ -81,7 +86,7 @@ POINTER_REL = ".claude/settings.local.json"
 
 def git_ignored(repo, rel):
     """Is `rel` ignored by the repo's git? False for a non-git dir."""
-    return subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", rel],
+    return subprocess.run([*BOX_GIT, "-C", str(repo), "check-ignore", "-q", rel],
                           capture_output=True).returncode == 0
 
 
@@ -142,7 +147,7 @@ def container_state(name):
 
 def github_slug(abs_path):
     """'owner/repo' for the repo's origin remote if it's on github, else None."""
-    url = subprocess.run(["git", "-C", str(abs_path), "remote", "get-url", "origin"],
+    url = subprocess.run([*BOX_GIT, "-C", str(abs_path), "remote", "get-url", "origin"],
                          capture_output=True, text=True).stdout.strip()
     m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
     return m.group(1) if m else None
@@ -780,6 +785,58 @@ def stack_compose_args(cfg):
     return ["-f", str(cfg["abs_path"] / rel)] if rel else []
 
 
+def load_compose_guard():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("compose_guard", HERE / "scripts" / "compose_guard.py")
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return guard
+
+
+def checked_compose_args(fleet, name, cfg, cf, env):
+    """The `-f` arguments to run a box's compose file with, after refusing one that reaches outside the box's own
+    folders (scripts/compose_guard.py). The box writes that file and the host's docker runs it. What is checked, and
+    then run, is a copy the host holds, so the box cannot swap the file in between."""
+    guard = load_compose_guard()
+    repo = cfg["abs_path"]
+    if cf:
+        src = Path(cf[1])
+    else:
+        names = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+        if any(list(repo.glob(f"{stem}.override.*")) for stem in ("compose", "docker-compose")):
+            die(f"{name}: compose override files are not supported for a box's stack")
+        src = next(repo / n for n in names if (repo / n).exists())
+    text = src.read_text()
+    if guard.pulls_in_files(text):
+        die(f"{name}: {src} uses include/extends, which a box's stack may not (they are read again after the check)")
+    held = fleet["state_root"] / "compose-guard" / name / src.name
+    held.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = held.with_name(f".{held.name}.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, held)
+    run = ["-f", str(held), "--project-directory", str(src.parent)]
+
+    def parsed(*extra):
+        r = subprocess.run(["docker", "compose", *run, "--profile", "*", "config", *extra, "--format", "json"],
+                           cwd=str(repo), env=env, capture_output=True, text=True)
+        if r.returncode:
+            die(f"{name}: could not read {src}: {r.stderr.strip()[-400:]}")
+        return json.loads(r.stdout)
+
+    config, unresolved = parsed(), parsed("--no-env-resolution")
+    env_files = [e if isinstance(e, str) else e["path"]
+                 for svc in (unresolved.get("services") or {}).values() for e in svc.get("env_file") or []]
+    stk = cfg.get("stack") or {}
+    roots = [repo, fleet["state_root"] / "data" / name, fleet["secrets_root"] / "stack" / name,
+             *(Path(x).expanduser() for x in stk.get("allow_paths") or [])]
+    found = guard.violations(config, env_files, box=name, project=stk.get("project") or name,
+                             roots=[str(r) for r in roots], networks=stk.get("networks") or [])
+    if found:
+        die(f"{name}: {src} is refused, it reaches outside the box:\n  " + "\n  ".join(found)
+            + "\n(fleet.json repos.<box>.stack.allow_paths / .networks widen what is allowed)")
+    return run
+
+
 def cmd_stack(fleet, a):
     """Run `docker compose` for a box's own stack with the host-supplied environment:
     `gent stack axt ps`, `gent stack axt up -d db`, `gent stack axt --profile backup run --rm backup`.
@@ -794,8 +851,10 @@ def cmd_stack(fleet, a):
     args = list(a.compose_args)
     if args[:1] == ["--"]:
         args = args[1:]
-    r = subprocess.run(["docker", "compose", *cf, *args], cwd=str(cfg["abs_path"]),
-                       env=stack_env(fleet, a.repo, cfg))
+    env = stack_env(fleet, a.repo, cfg)
+    if load_compose_guard().needs_check(args):
+        cf = checked_compose_args(fleet, a.repo, cfg, cf, env)
+    r = subprocess.run(["docker", "compose", *cf, *args], cwd=str(cfg["abs_path"]), env=env)
     sys.exit(r.returncode)
 
 
