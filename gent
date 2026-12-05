@@ -9,7 +9,7 @@ in tmux, attachable from the host.
 
 Stdlib only. The docker command is always printed before it runs — no magic.
 """
-import argparse, json, os, re, shlex, shutil, subprocess, sys, time
+import argparse, json, os, re, shlex, shutil, stat, subprocess, sys, time
 import urllib.error, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1839,11 +1839,73 @@ def host_actions_spool(fleet, name, cfg=None):
       no re-up and no new mount. Point it at a gitignored dir. Runner state stays
       under state_root either way — never somewhere the caller could edit it.
     """
+    base, parts = _ha_spool_parts(fleet, name, cfg)
+    for sub in ("requests", "results"):
+        os.close(_ha_dir(base, *parts, sub))
+    return base.joinpath(*parts)
+
+
+# ⚠ THE BOX WRITES THE SPOOL, AND THE HOST READS AND WRITES IT. A link planted there would
+#   make the host clobber, delete or read a file of its own choosing. So: below the first
+#   directory the box cannot replace, every step is opened without following links, and
+#   files are only ever reached through those open directories.
+def _ha_spool_parts(fleet, name, cfg=None):
+    """(base the box cannot replace, the path below it)."""
     rel = (cfg or {}).get("host_actions", {}).get("spool")
-    spool = (cfg["abs_path"] / rel) if rel else (host_actions_root(fleet, name) / "spool")
-    (spool / "requests").mkdir(parents=True, exist_ok=True)
-    (spool / "results").mkdir(parents=True, exist_ok=True)
-    return spool
+    if rel:
+        return Path(cfg["abs_path"]), Path(rel).parts
+    root = host_actions_root(fleet, name)
+    root.mkdir(parents=True, exist_ok=True)
+    return root, ("spool",)
+
+
+def _ha_dir(base, *parts):
+    """An open directory `base/parts…`, made if missing; OSError if any part is a link."""
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _ha_names(fd):
+    """[(mtime, name)] of the *.json entries of an open spool directory, oldest first."""
+    out = []
+    for n in os.listdir(fd):
+        if n.endswith(".json") and not n.startswith("."):
+            try:
+                out.append((os.stat(n, dir_fd=fd, follow_symlinks=False).st_mtime, n))
+            except FileNotFoundError:
+                pass
+    return sorted(out)
+
+
+class _HaRequest:
+    def __init__(self, fd, name):
+        self.fd, self.name, self.stem = fd, name, name[:-len(".json")]
+
+    def read_text(self):
+        h = os.open(self.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+        with os.fdopen(h, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(h).st_mode):
+                raise OSError("not a regular file")
+            return fh.read(65536).decode("utf-8", "replace")
+
+    def unlink(self, missing_ok=False):
+        try:
+            os.unlink(self.name, dir_fd=self.fd)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
 
 
 def host_action_specs(cfg):
@@ -2022,10 +2084,25 @@ def _ha_answer(spool, rid, req, **fields):
     body = {"id": rid, "action": req.get("action"), "asked": req.get("asked"),
             "why": req.get("why"), "answered": _ha_stamp()}
     body.update(fields)
-    tmp = spool / "results" / f".{rid}.tmp"
-    tmp.write_text(json.dumps(body, indent=1))
-    # Atomic rename: a caller polling for the file must never read a half-written one.
-    tmp.rename(spool / "results" / f"{rid}.json")
+    tmp = f".{rid}.tmp"
+    try:
+        base, parts = spool
+        fd = _ha_dir(base, *parts, "results")
+        try:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            h = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd)
+            with os.fdopen(h, "w") as fh:
+                fh.write(json.dumps(body, indent=1))
+            # Atomic rename: a caller polling for the file must never read a half-written one.
+            os.rename(tmp, f"{rid}.json", src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        # The box broke its own result path. Say so here; the other requests still run.
+        print(f"gent: could not write the result of {rid!r}: {e}", file=sys.stderr)
     return body
 
 
@@ -2159,7 +2236,14 @@ def run_host_actions(fleet, name, cfg, verbose=True):
     if not specs:
         return []
     root = host_actions_root(fleet, name)
-    spool = host_actions_spool(fleet, name, cfg)
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        spool = base, parts = _ha_spool_parts(fleet, name, cfg)
+        host_actions_spool(fleet, name, cfg)
+        requests = _ha_dir(base, *parts, "requests")
+    except OSError as e:
+        print(f"gent: {name}: host actions skipped, its spool cannot be opened safely: {e}", file=sys.stderr)
+        return []
     st = _ha_state(root)
     # Sweep FIRST, and its answers ride home in the same list every other result does.
     done = _ha_sweep_inflight(root, spool, verbose)
@@ -2167,8 +2251,8 @@ def run_host_actions(fleet, name, cfg, verbose=True):
     # Oldest first: a queue that reorders itself surprises a caller that wrote two
     # requests expecting them in order. (mtime, name) because two files written in the
     # same instant must still drain in a fixed order.
-    reqs = sorted((spool / "requests").glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name))
-    for f in reqs:
+    for _, n in _ha_names(requests):
+        f = _HaRequest(requests, n)
         try:
             res = _ha_handle(fleet, name, spool, st, cfg, specs, f, verbose)
         except Exception as e:                       # noqa: BLE001 — see below
@@ -2177,7 +2261,10 @@ def run_host_actions(fleet, name, cfg, verbose=True):
             #   branch unlinked the request and THEN raised on a missing key, so the ask
             #   vanished with no result — the caller polls a file that will never appear.
             #   A handler crash is a failed action, reported as one.
-            f.unlink(missing_ok=True)
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
             res = _ha_answer(spool, f.stem, {}, state="failed",
                              detail=f"host-action runner error: {e!r}")
         finally:
@@ -2188,12 +2275,18 @@ def run_host_actions(fleet, name, cfg, verbose=True):
     # Sweep read results. Cheap, and keeps a months-old failure from being mistaken for
     # a current one by a person listing the dir.
     cutoff = time.time() - RESULT_TTL_S
-    for r in (spool / "results").glob("*.json"):
-        try:
-            if r.stat().st_mtime < cutoff:
-                r.unlink(missing_ok=True)
-        except OSError:
-            pass
+    os.close(requests)
+    try:
+        results = _ha_dir(base, *parts, "results")
+    except OSError:
+        return done
+    for mtime, n in _ha_names(results):
+        if mtime < cutoff:
+            try:
+                os.unlink(n, dir_fd=results)
+            except OSError:
+                pass
+    os.close(results)
     return done
 
 

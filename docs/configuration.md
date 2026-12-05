@@ -116,6 +116,11 @@ high, name a `spool` relative to the repo root instead
 already mounted read-write, so the channel works immediately with no re-up and no
 new mount. Runner state stays under `state_root` either way.
 
+The box writes that directory, so the runner never follows a link in it: a spool
+path with a link in it is skipped, and a request that is not a plain file is
+refused. A host action is only as safe as what it runs: point `run` at a script
+the box cannot write, not at one in its repo.
+
 ```
 $GENT_HOST_ACTIONS/requests/<id>.json   {"action": "restart-api", "why": "backlog 637 note scrub",
                                          "asked": "2026-09-12T15:01:37.637400+00:00"}
